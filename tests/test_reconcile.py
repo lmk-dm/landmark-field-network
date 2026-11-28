@@ -20,6 +20,7 @@ def test_reconcile_returns_fiscal_npv() -> None:
     network = solve_network(model, plan)
     report = reconcile_plan(model, plan, network, case_id="toy_reconcile")
     assert report.engine == "landmark_economics"
-    assert len(report.projects) == 2
+    assert len([p for p in report.projects if p.kind == "development"]) == 2
+    assert len([p for p in report.projects if p.kind == "facility"]) == 1
     assert report.portfolio_npv_fiscal != 0.0
     assert "landmark-economics" in report.notes

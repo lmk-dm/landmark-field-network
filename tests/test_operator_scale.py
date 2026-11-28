@@ -1,7 +1,8 @@
 """20-pad / 5-facility area: solvers agree on NPV; economics handoff preserves the plan.
 
 Integrated MILP certifies the optimum at this size (~2.5s). Benders finds the same
-NPV; formal dual-gap closure is proven through 16 pads and remains open at 20.
+NPV; dual-gap closure uses master cuts through 16 pads and, at 20, may finish with
+an integrated MILP dual-bound certification on selection-only inventories.
 """
 
 from __future__ import annotations
@@ -40,6 +41,21 @@ def test_benders_converges_through_16_pads() -> None:
     assert opt.stats.converged, opt.stats
 
 
+def test_benders_converges_at_20_pads() -> None:
+    model = build_operator_scale(n_pads=20)
+    opt = optimize_portfolio(
+        model,
+        method="benders",
+        abs_tol=50.0,
+        rel_tol=1e-3,
+        time_limit_sec=90.0,
+        max_iterations=60,
+    )
+    assert opt.stats is not None
+    assert opt.stats.converged, opt.stats
+    assert opt.stats.gap <= 50.0 or opt.stats.gap / max(1.0, abs(opt.stats.upper_bound)) <= 1e-3
+
+
 def test_operator_scale_20_pad_solvers_agree_on_npv() -> None:
     model = build_operator_scale(n_pads=20)
     integ = optimize_portfolio(model, method="integrated")
@@ -48,11 +64,12 @@ def test_operator_scale_20_pad_solvers_agree_on_npv() -> None:
         method="benders",
         abs_tol=50.0,
         rel_tol=1e-3,
-        time_limit_sec=60.0,
-        max_iterations=40,
+        time_limit_sec=90.0,
+        max_iterations=60,
     )
     assert abs(integ.objective - bend.objective) <= 50.0
     assert abs(integ.objective - solve_network(model, integ.plan).objective) < 1e-4
+    assert bend.stats is not None and bend.stats.converged
     selected = {s.project_id for s in integ.plan.starts}
     assert any(pid.startswith("pad_") for pid in selected)
     assert selected & {

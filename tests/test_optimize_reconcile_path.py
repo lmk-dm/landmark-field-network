@@ -33,7 +33,14 @@ def test_optimize_export_and_reconcile_out_share_one_plan(tmp_path: Path) -> Non
     handoff = economics_project_list(model, opt.plan, opt.network, case_id="toy_shared")
     handoff_path = tmp_path / "handoff.json"
     handoff.write_json(handoff_path)
-    report = reconcile_plan(model, opt.plan, opt.network, case_id="toy_shared")
+    deck_path = tmp_path / "toy_shared.aries_job.txt"
+    report = reconcile_plan(
+        model,
+        opt.plan,
+        opt.network,
+        case_id="toy_shared",
+        deck_out=deck_path,
+    )
     reconcile_path = tmp_path / "reconcile.json"
     reconcile_path.write_text(json.dumps(report.to_dict(), indent=2))
 
@@ -52,3 +59,7 @@ def test_optimize_export_and_reconcile_out_share_one_plan(tmp_path: Path) -> Non
     assert handoff_ids & plan_ids
     assert report.engine == "landmark_economics"
     assert reconcile_path.is_file()
+    assert report.deck is not None
+    assert deck_path.is_file()
+    assert "FORMAT landmark.aries_job_deck.v1" in deck_path.read_text()
+    assert "deck" in report.to_dict()

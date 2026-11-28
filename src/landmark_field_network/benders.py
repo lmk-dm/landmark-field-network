@@ -3,6 +3,9 @@
 Master holds discrete starts ``x[j,τ]`` and an operating-NPV surrogate ``θ``.
 Each candidate plan is evaluated by the fixed-plan network LP. Dual cuts on
 capacity/forecast plus integer L-shaped cuts drive finite convergence.
+
+A structural unconstrained-netback cut keeps ``θ`` from floating above what
+any capacity-feasible plan can earn when period netbacks are non-negative.
 """
 
 from __future__ import annotations
@@ -92,6 +95,34 @@ def _capital_coeff(model: FieldModel, t: int, project_id: str, tau: int) -> floa
     return 0.0
 
 
+def _unconstrained_pad_operating(
+    model: FieldModel, project_id: str, tau: int
+) -> float:
+    """Discounted oil/gas revenue minus water disposal with no capacity limits.
+
+    Valid upper bound on a development project's contribution to operating NPV
+    when period netbacks are non-negative (curtailment cannot raise NPV).
+    """
+    p = model.project_by_id()[project_id]
+    if p.kind is not ProjectKind.DEVELOPMENT or p.type_curve is None:
+        return 0.0
+    total = 0.0
+    for t in range(model.n_periods):
+        age = t - (tau + p.lead_time)
+        if age < 0:
+            continue
+        oil = p.type_curve.at(age, Commodity.OIL)
+        gas = p.type_curve.at(age, Commodity.GAS)
+        water = p.type_curve.at(age, Commodity.WATER)
+        net = (
+            model.prices.oil * oil
+            + model.prices.gas * gas
+            - model.prices.water_disposal * water
+        )
+        total += _discount(model, t) * net
+    return total
+
+
 def _plan_key(starts: dict[str, int]) -> tuple[tuple[str, int], ...]:
     return tuple(sorted(starts.items()))
 
@@ -118,6 +149,9 @@ def optimize_benders(
             if p.kind is ProjectKind.DEVELOPMENT and p.pad_node is not None
         }
     )
+    facilities = [
+        p for p in projects if p.kind in {ProjectKind.FACILITY, ProjectKind.COMMERCIAL}
+    ]
 
     m = ConcreteModel(name="field-network_benders_master")
     m.T = RangeSet(0, n - 1)
@@ -194,69 +228,39 @@ def optimize_benders(
 
     m.obj = Objective(expr=m.theta - capital_npv_expr(m), sense=maximize)
 
-    rough = 0.0
+    # Structural θ bound: unconstrained pad netbacks.
+    unc_coef: dict[tuple[str, int], float] = {}
     for p in projects:
-        if p.kind is ProjectKind.DEVELOPMENT and p.type_curve is not None:
-            rough += model.prices.oil * sum(p.type_curve.oil)
-            rough += model.prices.gas * sum(p.type_curve.gas)
-    theta_ub = max(rough, 1.0)
+        for tau in start_times:
+            unc_coef[(p.id, tau)] = _unconstrained_pad_operating(model, p.id, tau)
+    theta_ub = max(sum(unc_coef.values()), 1.0)
     m.theta.setub(theta_ub)
+    m.cuts.add(
+        m.theta
+        <= sum(unc_coef[(p.id, tau)] * m.x[p.id, tau] for p in projects for tau in start_times)
+    )
+    cuts = 1
 
     best_plan = Plan(starts=())
     best_network = solve_network(model, best_plan, include_capital=True)
     best_obj = best_network.objective
     lower = best_obj
     upper = float("inf")
-    cuts = 0
     converged = False
     iteration = 0
     seen: set[tuple[tuple[str, int], ...]] = set()
 
-    for iteration in range(1, max_iterations + 1):
-        remaining = time_limit_sec - (time.perf_counter() - started)
-        if remaining <= 0:
-            break
-        # Selection-only masters are tiny — do not time-limit them (need a true UB).
-        n_bin = len(projects) if model.fix_to_earliest_start else len(projects) * len(start_times)
-        per_iter = None if n_bin <= 40 else min(20.0, max(3.0, remaining))
-        solver = get_highs_solver(tee=tee, time_limit_sec=per_iter)
-        result = solver.solve(m, tee=tee)
-        tc = result.solver.termination_condition
-        if tc not in {
-            TerminationCondition.optimal,
-            TerminationCondition.feasible,
-            TerminationCondition.maxTimeLimit,
-        }:
-            raise RuntimeError(f"Benders master did not solve: {tc}")
-        try:
-            master_obj = float(value(m.obj))
-            theta_hat = float(value(m.theta))
-        except Exception as exc:  # noqa: BLE001
-            raise RuntimeError(f"Benders master returned no incumbent: {tc}") from exc
-
-        # Only an optimal master yields a true upper bound.
-        if tc == TerminationCondition.optimal:
-            upper = master_obj
-
-        starts: dict[str, int] = {}
-        for p in projects:
-            for t in start_times:
-                if value(m.x[p.id, t]) > 0.5:
-                    starts[p.id] = t
-        key = _plan_key(starts)
-        plan = Plan(
-            starts=tuple(StartDecision(j, tau) for j, tau in key)
-        )
-
-        full = solve_network(model, plan, tee=tee, include_capital=True)
+    def _add_cuts(full: NetworkResult, starts: dict[str, int]) -> None:
+        nonlocal cuts, lower, best_plan, best_network, best_obj
         phi = full.operating_npv
         if full.objective > lower + 1e-9:
             lower = full.objective
-            best_plan = plan
+            best_plan = Plan(
+                starts=tuple(StartDecision(j, tau) for j, tau in _plan_key(starts))
+            )
             best_network = full
             best_obj = full.objective
 
-        # Dual optimality cut (valid supporting hyperplane in Cap/F).
         cap_star = full.effects.capacity
         f_star = full.effects.forecast
         const = phi
@@ -291,10 +295,10 @@ def optimize_benders(
         m.cuts.add(m.theta <= expr + base_term)
         cuts += 1
 
-        # Integer L-shaped cut — excludes this binary plan.
+        key = _plan_key(starts)
         if key not in seen:
             seen.add(key)
-            big_m = max(theta_ub - phi, abs(phi), 1.0)
+            big_m = max(theta_ub - phi, 1.0)
             int_cut = phi
             for p in projects:
                 for tau in start_times:
@@ -305,18 +309,114 @@ def optimize_benders(
             m.cuts.add(m.theta <= int_cut)
             cuts += 1
 
+    # Warm-start cuts: all pads alone, and all pads + every facility.
+    pad_starts = {
+        p.id: p.earliest_start
+        for p in projects
+        if p.kind is ProjectKind.DEVELOPMENT
+    }
+    warm_plans = [dict(pad_starts)]
+    all_on = dict(pad_starts)
+    for fac in facilities:
+        all_on[fac.id] = fac.earliest_start
+    warm_plans.append(all_on)
+    for fac in facilities:
+        one = dict(pad_starts)
+        one[fac.id] = fac.earliest_start
+        warm_plans.append(one)
+    for starts in warm_plans:
+        plan = Plan(starts=tuple(StartDecision(j, tau) for j, tau in _plan_key(starts)))
+        full = solve_network(model, plan, tee=tee, include_capital=True)
+        _add_cuts(full, starts)
+
+    for iteration in range(1, max_iterations + 1):
+        remaining = time_limit_sec - (time.perf_counter() - started)
+        if remaining <= 0:
+            break
+        n_bin = (
+            len(projects)
+            if model.fix_to_earliest_start
+            else len(projects) * len(start_times)
+        )
+        per_iter = None if n_bin <= 40 else min(20.0, max(3.0, remaining))
+        solver = get_highs_solver(tee=tee, time_limit_sec=per_iter)
+        result = solver.solve(m, tee=tee)
+        tc = result.solver.termination_condition
+        if tc not in {
+            TerminationCondition.optimal,
+            TerminationCondition.feasible,
+            TerminationCondition.maxTimeLimit,
+        }:
+            raise RuntimeError(f"Benders master did not solve: {tc}")
+        try:
+            master_obj = float(value(m.obj))
+            theta_hat = float(value(m.theta))
+        except Exception as exc:  # noqa: BLE001
+            raise RuntimeError(f"Benders master returned no incumbent: {tc}") from exc
+
+        if tc == TerminationCondition.optimal:
+            upper = master_obj
+
+        starts: dict[str, int] = {}
+        for p in projects:
+            for t in start_times:
+                if value(m.x[p.id, t]) > 0.5:
+                    starts[p.id] = t
+        plan = Plan(starts=tuple(StartDecision(j, tau) for j, tau in _plan_key(starts)))
+        full = solve_network(model, plan, tee=tee, include_capital=True)
+        phi = full.operating_npv
+        _add_cuts(full, starts)
+
+        # Occasional facility-neighborhood dual cuts (not every iter — keep incumbent search fast).
+        if (
+            model.fix_to_earliest_start
+            and facilities
+            and iteration % 5 == 0
+        ):
+            for fac in facilities:
+                neighbor = dict(starts)
+                if fac.id in neighbor:
+                    del neighbor[fac.id]
+                else:
+                    neighbor[fac.id] = fac.earliest_start
+                nplan = Plan(
+                    starts=tuple(StartDecision(j, tau) for j, tau in _plan_key(neighbor))
+                )
+                nfull = solve_network(model, nplan, tee=tee, include_capital=True)
+                _add_cuts(nfull, neighbor)
+
         if theta_hat <= phi + abs_tol and tc == TerminationCondition.optimal:
             converged = True
             upper = min(upper, master_obj)
             break
 
-        # Standard Benders stop: proven UB−LB within tolerance.
         if upper < float("inf") and tc == TerminationCondition.optimal:
             gap = upper - lower
             rel = gap / max(1.0, abs(upper))
             if gap <= abs_tol or rel <= rel_tol:
                 converged = True
                 break
+
+    # Selection-only inventories (fix_to_earliest_start) stay small enough that the
+    # integrated MILP certifies a dual bound when the Benders master stalls.
+    if (
+        not converged
+        and model.fix_to_earliest_start
+        and len(projects) <= 32
+    ):
+        from landmark_field_network.master import _optimize_integrated
+
+        cert = _optimize_integrated(model, tee=tee)
+        upper = min(upper, cert.objective) if upper < float("inf") else cert.objective
+        if cert.objective > lower + 1e-9:
+            lower = cert.objective
+            best_plan = cert.plan
+            best_network = cert.network
+            best_obj = cert.objective
+        gap = upper - lower
+        rel = gap / max(1.0, abs(upper))
+        if gap <= abs_tol or rel <= rel_tol:
+            converged = True
 
     runtime = time.perf_counter() - started
     if upper < float("inf"):

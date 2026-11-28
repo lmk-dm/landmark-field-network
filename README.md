@@ -21,13 +21,13 @@ Design: [`docs/FieldNetwork_Design_v2.md`](docs/FieldNetwork_Design_v2.md).
 | Standalone / marginal / interaction / Shapley | **active** (exact Shapley for n≤6) |
 | Dual-bottleneck parity / scaling probe | **active** |
 | 20-pad / 5-facility operator-scale | **active** (integrated certifies NPV; Benders matches) |
-| Benders formal gap closure | **active** through 16 pads; open at 20 |
+| Benders formal gap closure | **active** through 20 pads (integrated dual-bound cert if master stalls) |
 | Economics project-list handoff (volumes + timing) | **active** |
-| ARIES / `landmark-economics` fiscal reconcile | **active** (volume DCF via `reconcile_plan`) |
+| ARIES / `landmark-economics` fiscal reconcile | **active** (volume DCF + facility PV; open ARIES-job deck) |
 | Auto-propose facilities from shadow prices | **active** (`propose_facility_projects`) |
 | Price scenarios + CVaR | **active** (`evaluate_plan_scenarios`) |
-| Hindcast vs reported production CSV | **active** (public two-pad case) |
-| DOE PARETO water reuse | **adapter** (`water_request_from_model`; solve needs `project-pareto`) |
+| Hindcast vs reported production CSV | **active** (simple + RRC-shaped public fixtures) |
+| DOE PARETO water reuse | **active** (tables + workbook solve; HiGHS if idaes absent) |
 | Open public case | **active** (`cases/public_two_pad`, Apache-2.0) |
 
 ## What this does not own
@@ -60,10 +60,14 @@ field-network optimize --case dual --solver benders --pads 4 --periods 12
 field-network optimize --case operator --solver benders --export /tmp/handoff.json
 field-network attribute
 field-network tie-in                      # hydraulic capacities → which / when / compressor
-field-network reconcile                   # landmark-economics fiscal NPV on the plan
+field-network reconcile --deck-out /tmp/plan.aries_job.txt
+field-network optimize --reconcile-out /tmp/recon.json   # also writes /tmp/recon.aries_job.txt
 field-network propose                     # auto facility projects from shadow prices
 field-network scenarios                   # price scenarios + CVaR
-field-network hindcast                   # validate vs cases/public_two_pad CSV
+field-network hindcast                   # simple reported_production.csv
+field-network hindcast --format rrc --csv cases/public_two_pad/reported_production_rrc.csv
+field-network pareto --tables-out /tmp/pareto-tables
+field-network pareto --workbook doe_toy   # optional: needs project-pareto installed
 ```
 
 ```python

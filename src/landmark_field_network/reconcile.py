@@ -2,7 +2,9 @@
 
 Field Network's linear netbacks stay provisional. This module maps an
 ``EconomicsHandoff`` onto ``landmark_economics.dcf.run_dcf_from_forecast`` and
-returns project- and portfolio-level fiscal NPV for comparison.
+returns project- and portfolio-level fiscal NPV for comparison. An optional
+open ARIES-job deck (``aries_deck.write_aries_deck``) is the binary-adjacent
+handoff for external ARIES adapters — proprietary ecoline layouts stay out.
 """
 
 from __future__ import annotations
@@ -13,6 +15,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from landmark_field_network.aries_deck import AriesDeckArtifact, write_aries_deck
 from landmark_field_network.export import EconomicsHandoff, ExportedProject, economics_project_list
 from landmark_field_network.models import FieldModel, Plan
 from landmark_field_network.network import NetworkResult
@@ -25,6 +28,7 @@ class ProjectFiscalResult:
     npv_linear_share: float
     capital: float
     engine: str
+    kind: str = "development"
 
 
 @dataclass(frozen=True)
@@ -37,9 +41,10 @@ class FiscalReconcileReport:
     projects: tuple[ProjectFiscalResult, ...]
     engine: str
     notes: str
+    deck: AriesDeckArtifact | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "case_id": self.case_id,
             "portfolio_npv_linear": self.portfolio_npv_linear,
             "portfolio_npv_fiscal": self.portfolio_npv_fiscal,
@@ -53,10 +58,14 @@ class FiscalReconcileReport:
                     "npv_linear_share": p.npv_linear_share,
                     "capital": p.capital,
                     "engine": p.engine,
+                    "kind": p.kind,
                 }
                 for p in self.projects
             ],
         }
+        if self.deck is not None:
+            payload["deck"] = self.deck.to_dict()
+        return payload
 
 
 def _ensure_landmark_economics() -> Any:
@@ -133,14 +142,51 @@ def _annualize_discount(per_period: float) -> float:
     return (1.0 + per_period) ** 12 - 1.0
 
 
+def _facility_capital_pv(
+    handoff: EconomicsHandoff,
+    *,
+    discount_rate_per_period: float,
+) -> tuple[float, list[ProjectFiscalResult]]:
+    """Discount facility capital to t=0 and emit fiscal rows (negative NPV)."""
+    rows: list[ProjectFiscalResult] = []
+    total_pv = 0.0
+    r = discount_rate_per_period
+    for fac in handoff.facility_starts:
+        capital = [float(c) for c in (fac.get("capital") or [])]
+        start = int(fac.get("start_period") or 0)
+        lead = int(fac.get("lead_time") or 0)
+        # Spend profile starts at start_period; lead_time shifts first cash.
+        pv = 0.0
+        for i, cap in enumerate(capital):
+            t = start + lead + i
+            pv += cap / ((1.0 + r) ** t)
+        total_pv += pv
+        rows.append(
+            ProjectFiscalResult(
+                project_id=str(fac["project_id"]),
+                npv_fiscal=-pv,
+                npv_linear_share=0.0,
+                capital=float(sum(capital)),
+                engine="landmark_economics.facility_capital_pv",
+                kind="facility",
+            )
+        )
+    return total_pv, rows
+
+
 def reconcile_handoff(
     handoff: EconomicsHandoff,
     *,
     wi: float = 1.0,
     royalty: float = 0.0,
     case_start: date | None = None,
+    deck_out: str | Path | None = None,
 ) -> FiscalReconcileReport:
-    """Run landmark-economics DCF on each exported development project."""
+    """Run landmark-economics DCF on each exported development project.
+
+    Facility capital is discounted into the fiscal portfolio total. When
+    ``deck_out`` is set, also write the open ARIES-job deck for external engines.
+    """
     dcf_mod = _ensure_landmark_economics()
     start = case_start or date(2026, 1, 1)
     rows: list[ProjectFiscalResult] = []
@@ -152,9 +198,13 @@ def reconcile_handoff(
     boe_sum = sum(totals) or 1.0
 
     fiscal_sum = 0.0
+    discount = (
+        handoff.projects[0].discount_rate_per_period if handoff.projects else 0.0
+    )
     for p, boe in zip(handoff.projects, totals, strict=True):
         npv = _project_fiscal_npv(dcf_mod, p, wi=wi, royalty=royalty, case_start=start)
         fiscal_sum += npv
+        discount = p.discount_rate_per_period
         rows.append(
             ProjectFiscalResult(
                 project_id=p.project_id,
@@ -162,11 +212,31 @@ def reconcile_handoff(
                 npv_linear_share=handoff.portfolio_npv_linear * (boe / boe_sum),
                 capital=float(sum(p.capital)),
                 engine="landmark_economics.dcf.run_dcf_from_forecast",
+                kind="development",
             )
         )
 
-    # Facility capital is in the linear objective but not in development DCF rows;
-    # subtract facility capital PV already reflected in handoff linear NPV via note.
+    facility_pv, facility_rows = _facility_capital_pv(
+        handoff, discount_rate_per_period=discount
+    )
+    fiscal_sum -= facility_pv
+    rows.extend(facility_rows)
+
+    deck: AriesDeckArtifact | None = None
+    if deck_out is not None:
+        deck = write_aries_deck(
+            handoff, deck_out, case_start=start, wi=wi, royalty=royalty
+        )
+
+    notes = (
+        "Development projects reconciled via landmark-economics volume DCF; "
+        "facility capital discounted into fiscal portfolio NPV. "
+        "Open ARIES-job deck is the external-engine handoff "
+        "(proprietary ARIES ecolines stay out of this estate)."
+    )
+    if deck is not None:
+        notes += f" Deck written to {deck.path}."
+
     return FiscalReconcileReport(
         case_id=handoff.case_id,
         portfolio_npv_linear=handoff.portfolio_npv_linear,
@@ -174,11 +244,8 @@ def reconcile_handoff(
         delta=fiscal_sum - handoff.portfolio_npv_linear,
         projects=tuple(rows),
         engine="landmark_economics",
-        notes=(
-            "Development projects reconciled via landmark-economics volume DCF. "
-            "Facility capital remains in Field Network linear NPV only; full ARIES deck "
-            "reconcile is a follow-on for reported reserves economics."
-        ),
+        notes=notes,
+        deck=deck,
     )
 
 
@@ -191,6 +258,13 @@ def reconcile_plan(
     wi: float = 1.0,
     royalty: float = 0.0,
     case_start: date | None = None,
+    deck_out: str | Path | None = None,
 ) -> FiscalReconcileReport:
     handoff = economics_project_list(model, plan, network, case_id=case_id)
-    return reconcile_handoff(handoff, wi=wi, royalty=royalty, case_start=case_start)
+    return reconcile_handoff(
+        handoff,
+        wi=wi,
+        royalty=royalty,
+        case_start=case_start,
+        deck_out=deck_out,
+    )

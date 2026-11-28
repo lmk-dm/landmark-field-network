@@ -14,10 +14,15 @@ from landmark_field_network.examples import (
     write_contracts,
 )
 from landmark_field_network.export import economics_project_list
-from landmark_field_network.hindcast import load_reported_production_csv, validate_fixed_plan
+from landmark_field_network.hindcast import (
+    load_reported_production_csv,
+    load_rrc_production_csv,
+    validate_fixed_plan,
+)
 from landmark_field_network.master import optimize_portfolio
 from landmark_field_network.models import Plan, Prices, StartDecision
 from landmark_field_network.network import solve_network
+from landmark_field_network.pareto import solve_strategic_water, water_request_from_model
 from landmark_field_network.propose import propose_facility_projects
 from landmark_field_network.reconcile import reconcile_plan
 from landmark_field_network.scenarios import Scenario, evaluate_plan_scenarios
@@ -85,6 +90,14 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="fiscal-reconcile the optimized plan (same opt.plan/network) to this JSON path",
     )
+    p_opt.add_argument(
+        "--deck-out",
+        default=None,
+        help=(
+            "write open ARIES-job deck for the optimized plan; "
+            "defaults to <reconcile-out stem>.aries_job.txt when --reconcile-out is set"
+        ),
+    )
 
     p_attr = sub.add_parser("attribute", help="Optimize toy field then print value attribution")
     p_attr.add_argument(
@@ -104,13 +117,18 @@ def main(argv: list[str] | None = None) -> int:
         help="periods to defer the second pad / late upgrade plans",
     )
 
-    sub.add_parser(
+    p_rec = sub.add_parser(
         "reconcile",
         help="Fiscal reconcile fixed toy both+expand (use optimize --reconcile-out for capital path)",
     )
+    p_rec.add_argument(
+        "--deck-out",
+        default=None,
+        help="write open ARIES-job deck (landmark.aries_job_deck.v1) to this path",
+    )
     sub.add_parser("propose", help="Propose facility projects from toy both-pads shadow prices")
     sub.add_parser("scenarios", help="Price scenarios + CVaR on toy both-pads plan")
-    p_hc = sub.add_parser("hindcast", help="Validate fixed plan vs reported_production.csv")
+    p_hc = sub.add_parser("hindcast", help="Validate fixed plan vs reported production CSV")
     p_hc.add_argument(
         "--csv",
         default=str(
@@ -118,6 +136,29 @@ def main(argv: list[str] | None = None) -> int:
             / "cases"
             / "public_two_pad"
             / "reported_production.csv"
+        ),
+    )
+    p_hc.add_argument(
+        "--format",
+        choices=("simple", "rrc"),
+        default="simple",
+        help="simple period CSV or RRC-shaped (country+state+cycle) CSV",
+    )
+    p_pareto = sub.add_parser(
+        "pareto",
+        help="Emit Field Network→PARETO water tables; optionally solve with workbook",
+    )
+    p_pareto.add_argument(
+        "--tables-out",
+        default=str(Path("/tmp/field-network-pareto-tables")),
+        help="directory for operator water-table CSVs",
+    )
+    p_pareto.add_argument(
+        "--workbook",
+        default=None,
+        help=(
+            "PARETO Excel workbook for get_data → create_model → solve_model; "
+            "pass 'doe_toy' to smoke-solve the bundled DOE case study"
         ),
     )
 
@@ -182,14 +223,30 @@ def main(argv: list[str] | None = None) -> int:
             )
             path = handoff.write_json(args.export)
             payload["economics_handoff"] = str(path)
-        if args.reconcile_out:
-            report = reconcile_plan(model, opt.plan, opt.network, case_id=case_id)
-            out = Path(args.reconcile_out)
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_text(json.dumps(report.to_dict(), indent=2) + "\n")
-            payload["reconcile"] = str(out)
-            payload["reconcile_engine"] = report.engine
-            payload["portfolio_npv_fiscal"] = report.portfolio_npv_fiscal
+        if args.reconcile_out or args.deck_out:
+            deck_out = args.deck_out
+            if deck_out is None and args.reconcile_out:
+                deck_out = str(
+                    Path(args.reconcile_out).with_name(
+                        Path(args.reconcile_out).stem + ".aries_job.txt"
+                    )
+                )
+            report = reconcile_plan(
+                model,
+                opt.plan,
+                opt.network,
+                case_id=case_id,
+                deck_out=deck_out,
+            )
+            if args.reconcile_out:
+                out = Path(args.reconcile_out)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(json.dumps(report.to_dict(), indent=2) + "\n")
+                payload["reconcile"] = str(out)
+                payload["reconcile_engine"] = report.engine
+                payload["portfolio_npv_fiscal"] = report.portfolio_npv_fiscal
+            if report.deck is not None:
+                payload["aries_job_deck"] = report.deck.to_dict()
         print(json.dumps(payload, indent=2))
         return 0
 
@@ -254,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         network = solve_network(model, plan)
-        report = reconcile_plan(model, plan, network)
+        report = reconcile_plan(model, plan, network, deck_out=args.deck_out)
         print(json.dumps(report.to_dict(), indent=2))
         return 0
 
@@ -326,10 +383,47 @@ def main(argv: list[str] | None = None) -> int:
                 StartDecision("comp_expand", 0),
             )
         )
-        reported = load_reported_production_csv(args.csv)
+        if args.format == "rrc":
+            reported = load_rrc_production_csv(args.csv)
+        else:
+            reported = load_reported_production_csv(args.csv)
         report = validate_fixed_plan(model, plan, reported, tol=0.01)
         print(json.dumps(report.to_dict(), indent=2))
         return 0 if report.passed else 2
+
+    if args.cmd == "pareto":
+        model = build_toy_field()
+        req = water_request_from_model(model, case_id="cli_toy_water")
+        try:
+            result = solve_strategic_water(
+                req,
+                workbook=args.workbook,
+                tables_out=args.tables_out,
+            )
+        except ImportError as exc:
+            # Still emit tables so the offline workbook path works without PARETO.
+            from landmark_field_network.pareto import write_operator_water_tables
+
+            paths = write_operator_water_tables(req, args.tables_out)
+            print(
+                json.dumps(
+                    {
+                        "status": "tables_only",
+                        "error": str(exc),
+                        "tables": {k: str(v) for k, v in paths.items()},
+                        "request": req.to_dict(),
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+        print(json.dumps(result, indent=2))
+        return 0 if result.get("status") in {
+            "solved",
+            "solved_reference_workbook",
+            "tables_ready",
+            "workbook_required",
+        } else 2
 
     if args.cmd == "publish-capacity":
         out = Path(args.out)

@@ -20,8 +20,16 @@ field-network attribute
 field-network tie-in
 ```
 
-Hindcast CSV (`reported_production.csv`) is a synthetic “reported” series for
-the fixed both-pads+expand plan, used by `landmark_field_network.hindcast`.
+Hindcast CSVs for the fixed both-pads+expand plan:
+
+* `reported_production.csv` — simple `period,oil_bbl,gas_mcf,water_bbl`
+* `reported_production_rrc.csv` — synthetic RRC-shaped extract (`country`+`state`+cycle);
+  not scraped RRC data (Texas RRC site policy limits commercial reuse)
+
+```bash
+field-network hindcast
+field-network hindcast --format rrc --csv cases/public_two_pad/reported_production_rrc.csv
+```
 
 ## License
 

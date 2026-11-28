@@ -1,8 +1,14 @@
-"""Hindcast / public-data validation scaffold.
+"""Hindcast / public-data validation.
 
 Version 1 validates a *fixed* development plan against reported period
-production (RRC-shaped CSV). It does not scrape the Railroad Commission; the
-operator or a separate ingest job supplies the table.
+production. Two CSV contracts are supported:
+
+* simple: ``period,oil_bbl,gas_mcf,water_bbl``
+* RRC-shaped: lease/API + cycle year/month columns aggregated to periods
+
+This module does not scrape the Railroad Commission. Texas RRC site policy
+restricts commercial reuse; ship only synthetic RRC-shaped fixtures or operator-
+supplied extracts under your own rights clearance.
 """
 
 from __future__ import annotations
@@ -73,6 +79,92 @@ def load_reported_production_csv(path: str | Path) -> tuple[HindcastRow, ...]:
     return tuple(rows)
 
 
+def _lower_map(fieldnames: Sequence[str] | None) -> dict[str, str]:
+    return {name.lower(): name for name in (fieldnames or [])}
+
+
+def _pick(raw: dict[str, str], lower: dict[str, str], *aliases: str) -> str | None:
+    for alias in aliases:
+        key = lower.get(alias.lower())
+        if key is not None and raw.get(key) not in (None, ""):
+            return raw[key]
+    return None
+
+
+def load_rrc_production_csv(
+    path: str | Path,
+    *,
+    require_country: str = "US",
+    require_state: str = "TX",
+) -> tuple[HindcastRow, ...]:
+    """Load an RRC-shaped monthly production CSV and aggregate to periods.
+
+    Expected columns (case-insensitive; first match wins):
+
+    * identity: ``api_number`` / ``api`` / ``lease_number`` / ``lease_name``
+    * cycle: ``cycle_year``+``cycle_month`` or ``year``+``month`` or ``cycle``
+    * volumes: ``oil_bbl``/``oil``, ``gas_mcf``/``gas``, ``water_bbl``/``water``
+    * geography: ``country`` (ISO 3166-1) + ``state`` (admin1). Bare state codes
+      are rejected — Texas RRC rows must be ``country=US`` and ``state=TX``.
+
+    Rows are summed across leases for each calendar cycle; cycles are ordered
+    chronologically and remapped to ``period`` 0..N-1.
+    """
+    path = Path(path)
+    with path.open(newline="") as f:
+        reader = csv.DictReader(f)
+        lower = _lower_map(reader.fieldnames)
+        if "country" not in lower or "state" not in lower:
+            raise ValueError(
+                "RRC-shaped CSV must include country and state columns "
+                "(geo-identity: never filter on bare state)"
+            )
+
+        buckets: dict[tuple[int, int], list[float]] = {}
+        for raw in reader:
+            country = (_pick(raw, lower, "country") or "").strip().upper()
+            state = (_pick(raw, lower, "state", "admin1") or "").strip().upper()
+            if country != require_country.upper() or state != require_state.upper():
+                continue
+
+            year_s = _pick(raw, lower, "cycle_year", "year", "yr")
+            month_s = _pick(raw, lower, "cycle_month", "month", "mo")
+            cycle_s = _pick(raw, lower, "cycle", "prod_cycle")
+            if year_s is not None and month_s is not None:
+                year, month = int(year_s), int(month_s)
+            elif cycle_s is not None:
+                # YYYYMM or YYYY-MM
+                token = cycle_s.replace("-", "")
+                year, month = int(token[:4]), int(token[4:6])
+            else:
+                raise ValueError(
+                    "RRC-shaped CSV needs cycle_year+cycle_month (or cycle YYYYMM)"
+                )
+            if month < 1 or month > 12:
+                raise ValueError(f"invalid cycle month {month} in {path}")
+
+            oil = float(_pick(raw, lower, "oil_bbl", "oil", "oil_prod") or 0.0)
+            gas = float(_pick(raw, lower, "gas_mcf", "gas", "gas_prod") or 0.0)
+            water = float(_pick(raw, lower, "water_bbl", "water", "water_prod") or 0.0)
+            key = (year, month)
+            if key not in buckets:
+                buckets[key] = [0.0, 0.0, 0.0]
+            buckets[key][0] += oil
+            buckets[key][1] += gas
+            buckets[key][2] += water
+
+    if not buckets:
+        raise ValueError(
+            f"no rows with country={require_country} state={require_state} in {path}"
+        )
+
+    rows: list[HindcastRow] = []
+    for period, key in enumerate(sorted(buckets)):
+        oil, gas, water = buckets[key]
+        rows.append(HindcastRow(period=period, oil_bbl=oil, gas_mcf=gas, water_bbl=water))
+    return tuple(rows)
+
+
 def _mape(actual: list[float], predicted: list[float]) -> float:
     errs = []
     for a, p in zip(actual, predicted, strict=True):
@@ -123,6 +215,7 @@ def validate_fixed_plan(
         tol=tol,
         notes=(
             "Fixed-plan network validation against supplied reported production. "
-            "RRC ingest is out of band; feed a CSV built from public or operator data."
+            "RRC scrape is out of band; use load_rrc_production_csv on a rights-cleared "
+            "or synthetic RRC-shaped extract (country+state required)."
         ),
     )
