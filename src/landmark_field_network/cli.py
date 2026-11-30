@@ -171,6 +171,12 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="output directory (writes *_capacity.json)",
     )
+    p_cap.add_argument(
+        "--gom-spare-factor",
+        type=float,
+        default=1.0,
+        help="Scale Gulf of Mexico spare_gas_mscfd only (ensemble realization; default 1.0)",
+    )
 
     args = parser.parse_args(argv)
 
@@ -427,7 +433,16 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "publish-capacity":
         out = Path(args.out)
-        paths = write_contracts(out)
+        factor = float(args.gom_spare_factor)
+        paths = write_contracts(out, gom_spare_gas_factor=factor)
+        gom = next(
+            (
+                json.loads(p.read_text())
+                for p in paths
+                if p.name == "gulf_of_mexico_capacity.json"
+            ),
+            {},
+        )
         print(
             json.dumps(
                 {
@@ -435,6 +450,8 @@ def main(argv: list[str] | None = None) -> int:
                     "files": [str(p.name) for p in paths],
                     "count": len(paths),
                     "source": "landmark-field-network.examples.reference_capacity",
+                    "gom_spare_gas_factor": factor,
+                    "gom_spare_gas_mscfd": gom.get("spare_gas_mscfd"),
                 },
                 indent=2,
             )

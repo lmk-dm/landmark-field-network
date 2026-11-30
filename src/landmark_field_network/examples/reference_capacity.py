@@ -67,23 +67,43 @@ CONTRACTS: tuple[dict[str, Any], ...] = (
 )
 
 
-def contracts() -> list[dict[str, Any]]:
+def contracts(*, gom_spare_gas_factor: float = 1.0) -> list[dict[str, Any]]:
+    """Reference Energy spare contracts.
+
+    ``gom_spare_gas_factor`` scales only Gulf of Mexico spare gas (ensemble /
+    AAM realization shock). Other assets stay at the published base. Factor must
+    be positive. Capital loads these JSON files; it does not own the spare number.
+    """
+    if gom_spare_gas_factor <= 0.0 or gom_spare_gas_factor != gom_spare_gas_factor:
+        raise ValueError("gom_spare_gas_factor must be a positive finite float")
     out = []
     for row in CONTRACTS:
         item = dict(row)
         item["synthetic"] = True
-        item["notes"] = (
+        notes = (
             "Base spare capacity from the field-network capacity contract. "
             "Facility Candidates add capacity via gas_add_mscfd / water_add_bwpd."
         )
+        if item["asset"] == "Gulf of Mexico" and gom_spare_gas_factor != 1.0:
+            base = float(item["spare_gas_mscfd"])
+            item["spare_gas_mscfd"] = base * float(gom_spare_gas_factor)
+            item["gom_spare_gas_factor"] = float(gom_spare_gas_factor)
+            item["spare_gas_mscfd_base"] = base
+            notes = (
+                f"{notes} GoM spare_gas_mscfd = {base} × {gom_spare_gas_factor} "
+                f"(realization shock owned by field-network publish-capacity)."
+            )
+        item["notes"] = notes
         out.append(item)
     return out
 
 
-def write_contracts(out_dir: Path) -> list[Path]:
+def write_contracts(
+    out_dir: Path, *, gom_spare_gas_factor: float = 1.0
+) -> list[Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
-    for row in contracts():
+    for row in contracts(gom_spare_gas_factor=gom_spare_gas_factor):
         slug = (
             row["asset"]
             .lower()
