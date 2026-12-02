@@ -48,7 +48,8 @@ network-hydraulics dump_two_pad_capacity / dump_capacity JSON
   CLI: field-network tie-in
   owner of Mcf figures: network-hydraulics (not Field Network)
 EconomicsHandoff
-  → reconcile_plan → landmark_economics.dcf.run_dcf_from_forecast
+  → reconcile_plan → POST {ECONOMICS_URL}/api/v1/dcf/volume-runs
+    (Rust landmark-economics-core; no in-process Python DCF)
   → facility capital PV folded into fiscal portfolio
   → optional write_aries_deck (landmark.aries_job_deck.v1)
   proof: tests/test_reconcile.py

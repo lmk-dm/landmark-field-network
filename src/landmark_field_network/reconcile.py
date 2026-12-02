@@ -1,15 +1,22 @@
-"""Fiscal reconcile of a Field Network plan through landmark-economics.
+"""Fiscal reconcile of a Field Network plan through landmark-economics HTTP.
 
 Field Network's linear netbacks stay provisional. This module maps an
-``EconomicsHandoff`` onto ``landmark_economics.dcf.run_dcf_from_forecast`` and
-returns project- and portfolio-level fiscal NPV for comparison. An optional
-open ARIES-job deck (``aries_deck.write_aries_deck``) is the binary-adjacent
-handoff for external ARIES adapters — proprietary ecoline layouts stay out.
+``EconomicsHandoff`` onto ``POST {ECONOMICS_URL}/api/v1/dcf/volume-runs``
+(Rust ``landmark-economics-core``) and returns project- and portfolio-level
+fiscal NPV. No in-process Python DCF; peer unavailable → raise.
+
+An optional open ARIES-job deck (``aries_deck.write_aries_deck``) is the
+binary-adjacent handoff for external ARIES adapters — proprietary ecoline
+layouts stay out.
 """
 
 from __future__ import annotations
 
-import sys
+import json
+import math
+import os
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -19,6 +26,15 @@ from landmark_field_network.aries_deck import AriesDeckArtifact, write_aries_dec
 from landmark_field_network.export import EconomicsHandoff, ExportedProject, economics_project_list
 from landmark_field_network.models import FieldModel, Plan
 from landmark_field_network.network import NetworkResult
+
+DEFAULT_ECONOMICS_URL = "http://127.0.0.1:8091"
+VOLUME_RUNS_PATH = "/api/v1/dcf/volume-runs"
+ENGINE_LABEL = "landmark-economics:POST /api/v1/dcf/volume-runs"
+SEVERANCE_TAX = 0.046
+
+
+class EconomicsUnavailable(RuntimeError):
+    """landmark-economics peer missing, errored, or returned unusable KPI."""
 
 
 @dataclass(frozen=True)
@@ -68,78 +84,103 @@ class FiscalReconcileReport:
         return payload
 
 
-def _ensure_landmark_economics() -> Any:
+def economics_url() -> str:
+    return os.environ.get("ECONOMICS_URL", DEFAULT_ECONOMICS_URL).rstrip("/")
+
+
+def post_volume_runs(body: dict[str, Any], *, timeout: float = 60.0) -> dict[str, Any]:
+    """POST one volume-DCF request. Fail closed — no Python DCF fallback."""
+    url = f"{economics_url()}{VOLUME_RUNS_PATH}"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
     try:
-        import landmark_economics.dcf as dcf  # type: ignore
-
-        return dcf
-    except ImportError:
-        pass
-    # Workspace sibling: 50-decisions-economics/landmark-forecast/engines/economics
-    here = Path(__file__).resolve()
-    candidate = (
-        here.parents[4]
-        / "landmark-forecast"
-        / "engines"
-        / "economics"
-    )
-    # parents: reconcile.py → landmark_field_network → src → landmark-field-network → 50-decisions-economics
-    alt = here.parents[3] / "landmark-forecast" / "engines" / "economics"
-    for path in (alt, candidate):
-        if (path / "landmark_economics" / "dcf.py").is_file():
-            sys.path.insert(0, str(path))
-            import landmark_economics.dcf as dcf  # type: ignore
-
-            return dcf
-    raise ImportError(
-        "landmark_economics is required for fiscal reconcile; "
-        "install the forecast economics package or run inside the Landmark workspace"
-    )
-
-
-def _project_fiscal_npv(
-    dcf_mod: Any,
-    project: ExportedProject,
-    *,
-    wi: float,
-    royalty: float,
-    case_start: date,
-) -> float:
-    capital = float(sum(project.capital))
-    # Field Network periods are planning steps (often months). Feed them as months.
-    params = dcf_mod.DcfParams(
-        price_oil_bbl=project.oil_price,
-        differential_bbl=0.0,
-        gas_ngl_uplift_boe=0.0,
-        fixed_loe_mo=0.0,
-        variable_loe_boe=0.0,
-        severance_tax=0.046,
-        ad_valorem_tax=0.0,
-        capex=capital,
-        discount_rate=_annualize_discount(project.discount_rate_per_period),
-        economic_limit_boed=0.0,
-        n_months_max=max(len(project.oil_bbl), 1),
-    )
-    interest = dcf_mod.SimpleInterest(wi=wi, royalty=royalty)
-    result = dcf_mod.run_dcf_from_forecast(
-        project.oil_bbl,
-        project.gas_mcf,
-        project.water_bbl,
-        params,
-        interest,
-        case_start=case_start,
-        price_gas_mcf=project.gas_price,
-        water_opex_bbl=project.water_disposal_price,
-    )
-    return float(result.npv)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise EconomicsUnavailable(f"{url} → HTTP {exc.code}: {detail}") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise EconomicsUnavailable(f"{url} unavailable: {exc}") from exc
+    kpi = payload.get("kpi") if isinstance(payload, dict) else None
+    if not isinstance(kpi, dict) or not isinstance(kpi.get("npv"), (int, float)):
+        raise EconomicsUnavailable(f"{url} returned no kpi.npv")
+    if not math.isfinite(float(kpi["npv"])):
+        raise EconomicsUnavailable(f"{url} returned non-finite kpi.npv")
+    return payload
 
 
 def _annualize_discount(per_period: float) -> float:
     """Convert per-period discount to an annual rate assuming monthly periods."""
     if per_period <= -1.0:
         raise ValueError("discount_rate_per_period must be > -1")
-    # (1+r_period)^12 - 1
     return (1.0 + per_period) ** 12 - 1.0
+
+
+def _water_fixed_loe_mo(project: ExportedProject) -> float:
+    """Map water disposal into volume-runs ``fixed_loe_mo``.
+
+    Rust volume-runs has no water stream. Python ``run_dcf_from_forecast`` applied
+    ``wi * water_opex_bbl * water[m]`` each month. Mean monthly disposal cost
+    preserves the horizon total under flat LOE (PV timing may differ slightly).
+    """
+    n = max(len(project.water_bbl), 1)
+    total = sum(float(w) * float(project.water_disposal_price) for w in project.water_bbl)
+    return total / float(n)
+
+
+def _volume_runs_body(
+    project: ExportedProject,
+    *,
+    wi: float,
+    royalty: float,
+    case_start: date,
+) -> dict[str, Any]:
+    n = max(len(project.oil_bbl), len(project.gas_mcf), 1)
+    oil = list(project.oil_bbl) + [0.0] * max(0, n - len(project.oil_bbl))
+    gas = list(project.gas_mcf) + [0.0] * max(0, n - len(project.gas_mcf))
+    capital = float(sum(project.capital))
+    return {
+        "volumes": [
+            {"oil_bbl": float(o), "gas_mcf": float(g)}
+            for o, g in zip(oil[:n], gas[:n], strict=True)
+        ],
+        "prices": {
+            "oil_usd_per_bbl": float(project.oil_price),
+            "gas_usd_per_mcf": float(project.gas_price),
+        },
+        "params": {
+            "price_oil_bbl": float(project.oil_price),
+            "differential_bbl": 0.0,
+            "gas_ngl_uplift_boe": 0.0,
+            "fixed_loe_mo": _water_fixed_loe_mo(project),
+            "variable_loe_boe": 0.0,
+            "severance_tax": SEVERANCE_TAX,
+            "ad_valorem_tax": 0.0,
+            "capex": capital,
+            "discount_rate": _annualize_discount(project.discount_rate_per_period),
+            "economic_limit_boed": 0.0,
+            "n_months_max": n,
+        },
+        "interest": {"wi": float(wi), "royalty": float(royalty), "total_orri": 0.0},
+        "case_start": case_start.isoformat(),
+    }
+
+
+def _project_fiscal_npv(
+    project: ExportedProject,
+    *,
+    wi: float,
+    royalty: float,
+    case_start: date,
+) -> float:
+    payload = post_volume_runs(
+        _volume_runs_body(project, wi=wi, royalty=royalty, case_start=case_start)
+    )
+    return float(payload["kpi"]["npv"])
 
 
 def _facility_capital_pv(
@@ -155,7 +196,6 @@ def _facility_capital_pv(
         capital = [float(c) for c in (fac.get("capital") or [])]
         start = int(fac.get("start_period") or 0)
         lead = int(fac.get("lead_time") or 0)
-        # Spend profile starts at start_period; lead_time shifts first cash.
         pv = 0.0
         for i, cap in enumerate(capital):
             t = start + lead + i
@@ -167,7 +207,7 @@ def _facility_capital_pv(
                 npv_fiscal=-pv,
                 npv_linear_share=0.0,
                 capital=float(sum(capital)),
-                engine="landmark_economics.facility_capital_pv",
+                engine="landmark_field_network.facility_capital_pv",
                 kind="facility",
             )
         )
@@ -182,15 +222,14 @@ def reconcile_handoff(
     case_start: date | None = None,
     deck_out: str | Path | None = None,
 ) -> FiscalReconcileReport:
-    """Run landmark-economics DCF on each exported development project.
+    """Run landmark-economics volume-runs DCF on each exported development project.
 
     Facility capital is discounted into the fiscal portfolio total. When
     ``deck_out`` is set, also write the open ARIES-job deck for external engines.
+    Raises ``EconomicsUnavailable`` when ``ECONOMICS_URL`` cannot serve a run.
     """
-    dcf_mod = _ensure_landmark_economics()
     start = case_start or date(2026, 1, 1)
     rows: list[ProjectFiscalResult] = []
-    # Linear share: allocate portfolio linear NPV by gas+oil BOE produced.
     totals = []
     for p in handoff.projects:
         boe = sum(p.oil_bbl) + sum(p.gas_mcf) / 6.0
@@ -202,7 +241,7 @@ def reconcile_handoff(
         handoff.projects[0].discount_rate_per_period if handoff.projects else 0.0
     )
     for p, boe in zip(handoff.projects, totals, strict=True):
-        npv = _project_fiscal_npv(dcf_mod, p, wi=wi, royalty=royalty, case_start=start)
+        npv = _project_fiscal_npv(p, wi=wi, royalty=royalty, case_start=start)
         fiscal_sum += npv
         discount = p.discount_rate_per_period
         rows.append(
@@ -211,7 +250,7 @@ def reconcile_handoff(
                 npv_fiscal=npv,
                 npv_linear_share=handoff.portfolio_npv_linear * (boe / boe_sum),
                 capital=float(sum(p.capital)),
-                engine="landmark_economics.dcf.run_dcf_from_forecast",
+                engine=ENGINE_LABEL,
                 kind="development",
             )
         )
@@ -229,8 +268,10 @@ def reconcile_handoff(
         )
 
     notes = (
-        "Development projects reconciled via landmark-economics volume DCF; "
+        "Development projects reconciled via landmark-economics POST "
+        f"{VOLUME_RUNS_PATH} (Rust landmark-economics-core); "
         "facility capital discounted into fiscal portfolio NPV. "
+        "Water disposal mapped to fixed_loe_mo (mean monthly). "
         "Open ARIES-job deck is the external-engine handoff "
         "(proprietary ARIES ecolines stay out of this estate)."
     )

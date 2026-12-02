@@ -16,7 +16,9 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
 pareto = ["project-pareto>=0.9"]
-economics = ["sqlalchemy>=2.0"]  # landmark-economics resolved from workspace path
+# Fiscal reconcile posts to ECONOMICS_URL (Rust econ :8091). sqlalchemy remains
+# for optional land/NRI tooling only — not required for volume-runs reconcile.
+economics = ["sqlalchemy>=2.0"]
 
 [project.scripts]
 field-network = "landmark_field_network.cli:main"

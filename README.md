@@ -23,7 +23,7 @@ Design: [`docs/FieldNetwork_Design_v2.md`](docs/FieldNetwork_Design_v2.md).
 | 20-pad / 5-facility operator-scale | **active** (integrated certifies NPV; Benders matches) |
 | Benders formal gap closure | **active** through 20 pads (integrated dual-bound cert if master stalls) |
 | Economics project-list handoff (volumes + timing) | **active** |
-| ARIES / `landmark-economics` fiscal reconcile | **active** (volume DCF + facility PV; open ARIES-job deck) |
+| ARIES / `landmark-economics` fiscal reconcile | **active** (HTTP `POST /api/v1/dcf/volume-runs` + facility PV; open ARIES-job deck) |
 | Auto-propose facilities from shadow prices | **active** (`propose_facility_projects`) |
 | Price scenarios + CVaR | **active** (`evaluate_plan_scenarios`) |
 | Hindcast vs reported production CSV | **active** (simple + RRC-shaped public fixtures) |
@@ -32,7 +32,7 @@ Design: [`docs/FieldNetwork_Design_v2.md`](docs/FieldNetwork_Design_v2.md).
 
 ## What this does not own
 
-- DCF kernel itself → `landmark-economics` (Field Network calls it for reconcile; does not reimplement)
+- DCF kernel itself → Rust `landmark-economics-core` via `ECONOMICS_URL` volume-runs (Field Network does not reimplement or import Python `run_dcf_from_forecast`)
 - Company capital allocation across assets → `landmark-capital` (consumes `EconomicsHandoff` as Candidates; see `landmark-capital/docs/ESTATE_CAPITAL_PATH.md`)
 - DSU pattern / spacing search → `landmark-dsu`
 - Fixed-EV capital/rig knapsack → `landmark-decision-simulation`

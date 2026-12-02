@@ -35,12 +35,17 @@ from landmark_field_network.pareto import (
 )
 from landmark_field_network.plan_effects import PlanEffects, apply_plan
 from landmark_field_network.propose import propose_facility_projects, with_proposed_facilities
-from landmark_field_network.reconcile import FiscalReconcileReport, reconcile_plan
+from landmark_field_network.reconcile import (
+    EconomicsUnavailable,
+    FiscalReconcileReport,
+    reconcile_plan,
+)
 from landmark_field_network.scenarios import Scenario, ScenarioEvaluation, evaluate_plan_scenarios
 
 __all__ = [
     "AriesDeckArtifact",
     "EconomicsHandoff",
+    "EconomicsUnavailable",
     "ExportedProject",
     "FiscalReconcileReport",
     "HindcastReport",
